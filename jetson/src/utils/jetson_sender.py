@@ -233,8 +233,22 @@ class JetsonTelemetrySender:
                 }
 
         motor = motor_info or {}
-        pan_cmd = _as_number(motor.get("pan"), cast=int)
-        tilt_cmd = _as_number(motor.get("tilt"), cast=int)
+        present_pan = _as_number(motor.get("present_pan"), cast=int)
+        present_tilt = _as_number(motor.get("present_tilt"), cast=int)
+        present_timestamp = _as_number(motor.get("present_timestamp"))
+        present_fresh = (
+            present_timestamp is None
+            or (
+                present_timestamp > 0.0
+                and (float(timestamp) - float(present_timestamp)) <= 2.0
+            )
+        )
+        pan_cmd = present_pan if present_fresh else None
+        if pan_cmd is None:
+            pan_cmd = _as_number(motor.get("pan"), cast=int)
+        tilt_cmd = present_tilt if present_fresh else None
+        if tilt_cmd is None:
+            tilt_cmd = _as_number(motor.get("tilt"), cast=int)
         pan_deg = _as_number(motor.get("pan_deg"))
         if pan_deg is None:
             pan_deg = _pan_tick_to_direction_deg(pan_cmd, pan_min, pan_max, pan_dir)
@@ -261,16 +275,34 @@ class JetsonTelemetrySender:
                 "motor_deg": float(pan_deg),
             }
 
-        if audio_info:
-            audio = {
-                "enabled": bool(audio_info.get("enabled", False)),
-            }
-            audio_direction = _as_number(audio_info.get("direction_deg"))
-            audio_confidence = _as_number(audio_info.get("confidence"), default=0.0)
-            if audio_direction is not None:
-                audio["direction_deg"] = float(audio_direction)
-            audio["confidence"] = float(audio_confidence)
-            payload["audio"] = audio
+        audio_source = audio_info or {}
+        audio = {
+            "enabled": bool(audio_source.get("enabled", False)),
+        }
+        audio_direction = _as_number(audio_source.get("direction_deg"))
+        audio_confidence = _as_number(audio_source.get("confidence"), default=0.0)
+        if audio_direction is not None:
+            audio["direction_deg"] = float(audio_direction)
+        audio["drone_detected"] = bool(audio_source.get("drone_detected", False))
+        audio_sector = audio_source.get("sector")
+        if audio_sector is not None:
+            audio["sector"] = str(audio_sector)
+        audio_sector_index = _as_number(audio_source.get("sector_index"), cast=int)
+        if audio_sector_index is not None:
+            audio["sector_index"] = int(audio_sector_index)
+        audio_sector_count = _as_number(audio_source.get("sector_count"), cast=int)
+        if audio_sector_count is not None:
+            audio["sector_count"] = int(audio_sector_count)
+        audio_target_motor_deg = _as_number(audio_source.get("target_motor_deg"))
+        if audio_target_motor_deg is not None:
+            audio["target_motor_deg"] = float(audio_target_motor_deg) % 360.0
+        audio["confidence"] = float(_clamp(audio_confidence, 0.0, 1.0))
+        audio["detected"] = bool(audio_source.get("detected", False))
+        audio["fallback_active"] = bool(audio_source.get("fallback_active", False))
+        audio["status"] = str(
+            audio_source.get("status", "IDLE" if audio["enabled"] else "OFF")
+        )
+        payload["audio"] = audio
 
         laser = {
             "armed": bool((laser_info or {}).get("armed", False)),
@@ -288,17 +320,28 @@ class JetsonTelemetrySender:
                 "area": _as_number(laser_dot.get("area"), default=0, cast=int),
                 "inside_bbox": bool(laser_dot.get("inside_bbox", False)),
                 "hit_count": _as_number(laser_dot.get("hit_count"), default=0, cast=int),
-                "hit_window": _as_number(laser_dot.get("hit_window"), default=0, cast=int),
+                "hit_window": _as_number(laser_dot.get("hit_window"), default=5, cast=int),
             }
-        if laser_info:
-            laser["fire"] = {
-                "active": bool(laser_info.get("fire_active", False)),
-                "result": str(laser_info.get("fire_result", "idle")),
-                "id": _as_number(laser_info.get("fire_id"), default=0, cast=int),
-                "hit_frames": _as_number(laser_info.get("fire_hit_frames"), default=0, cast=int),
-                "sample_frames": _as_number(laser_info.get("fire_sample_frames"), default=0, cast=int),
-                "window_sec": _as_number(laser_info.get("fire_window_sec"), default=0.0),
+        else:
+            laser["dot"] = {
+                "detected": False,
+                "x": None,
+                "y": None,
+                "score": 0.0,
+                "area": 0,
+                "inside_bbox": False,
+                "hit_count": 0,
+                "hit_window": 5,
             }
+        laser_source = laser_info or {}
+        laser["fire"] = {
+            "active": bool(laser_source.get("fire_active", False)),
+            "result": str(laser_source.get("fire_result", "idle")),
+            "id": _as_number(laser_source.get("fire_id"), default=0, cast=int),
+            "hit_frames": _as_number(laser_source.get("fire_hit_frames"), default=0, cast=int),
+            "sample_frames": _as_number(laser_source.get("fire_sample_frames"), default=0, cast=int),
+            "window_sec": _as_number(laser_source.get("fire_window_sec"), default=1.0),
+        }
         payload["laser"] = laser
 
         return payload

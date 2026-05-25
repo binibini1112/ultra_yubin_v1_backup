@@ -85,6 +85,7 @@ class AntiDroneDisplay:
         reticle_color = GREEN if target_visible else AMBER if audio_detected and audio_age < 2.0 else MUTED
         self._draw_target_box(frame, target)
         self._draw_fire_bbox(frame, fire_status)
+        self._draw_laser_dot(frame, fire_status)
         if getattr(config, "UI_SHOW_LASER_CENTER_MARKER", False):
             self._draw_laser_center_marker(frame, w // 2, h // 2)
         if getattr(config, "UI_SHOW_RETICLE", True):
@@ -184,12 +185,32 @@ class AntiDroneDisplay:
             return
         box = fire_status.get("fire_bbox")
         if not box:
+            laser_dot = fire_status.get("laser_dot") or {}
+            box = laser_dot.get("hit_bbox")
+        if not box:
             return
         try:
             x1, y1, x2, y2 = [int(v) for v in box]
         except (TypeError, ValueError):
             return
         cv2.rectangle(frame, (x1, y1), (x2, y2), AMBER, 2, self.line_type)
+
+    def _draw_laser_dot(self, frame, fire_status):
+        laser_dot = (fire_status or {}).get("laser_dot") if fire_status else None
+        if not laser_dot or not laser_dot.get("detected"):
+            return
+        try:
+            x = int(laser_dot.get("x"))
+            y = int(laser_dot.get("y"))
+        except (TypeError, ValueError):
+            return
+        h, w = frame.shape[:2]
+        if x < 0 or y < 0 or x >= w or y >= h:
+            return
+        color = GREEN if laser_dot.get("inside_hit_bbox") else RED
+        cv2.circle(frame, (x, y), 9, BLACK, 2, self.line_type)
+        cv2.circle(frame, (x, y), 7, color, 2, self.line_type)
+        cv2.circle(frame, (x, y), 2, color, -1, self.line_type)
 
     def _draw_top_status(self, frame, fps, state, target, audio_detected,
                          audio_status, audio_score, audio_rms, audio_doa, audio_age,
@@ -230,24 +251,31 @@ class AntiDroneDisplay:
                 self._label(frame, f"DIST {rounded_m:.1f}m", max(14, w - 150), h - 18, CYAN)
             except Exception:
                 pass
-        laser_dot = (fire_status or {}).get("laser_dot") if fire_status else None
-        if (fire_status or {}).get("hit_detected"):
-            self._label(frame, "HIT", max(14, w // 2 - 30), h - 18, RED)
+        if (
+            (fire_status or {}).get("hit_detected")
+            or (fire_status or {}).get("fire_result") == "hit"
+        ):
+            self._center_label(frame, "HIT", h - 28, RED, scale=1.10, thickness=2)
         elif (fire_status or {}).get("fire_active"):
-            self._label(frame, "FIRE CHECK", max(14, w // 2 - 66), h - 18, AMBER)
+            self._center_label(frame, "FIRE CHECK", h - 28, AMBER, scale=0.92, thickness=2)
         elif (fire_status or {}).get("fire_result") == "miss":
-            self._label(frame, "MISS", max(14, w // 2 - 38), h - 18, MUTED)
+            self._center_label(frame, "MISS", h - 28, MUTED, scale=0.92, thickness=2)
 
     def _draw_motor_hint(self, frame, motor_info):
         return
 
-    def _label(self, frame, text, x, y, color):
-        (tw, th), _ = cv2.getTextSize(text, FONT_MAIN, 0.54, 1)
+    def _center_label(self, frame, text, y, color, scale=0.90, thickness=2):
+        (tw, _), _ = cv2.getTextSize(text, FONT_MAIN, scale, thickness)
+        x = (frame.shape[1] - tw) // 2 - 12
+        self._label(frame, text, x, y, color, scale=scale, thickness=thickness)
+
+    def _label(self, frame, text, x, y, color, scale=0.54, thickness=1):
+        (tw, th), _ = cv2.getTextSize(text, FONT_MAIN, scale, thickness)
         x = max(0, min(frame.shape[1] - tw - 16, int(x)))
         y = max(th + 8, min(frame.shape[0] - 8, int(y)))
-        cv2.rectangle(frame, (x, y - th - 8), (x + tw + 14, y + 5), BLACK, -1)
-        cv2.rectangle(frame, (x, y - th - 8), (x + tw + 14, y + 5), color, 1, self.line_type)
-        cv2.putText(frame, text, (x + 7, y), FONT_MAIN, 0.54, color, 1, self.line_type)
+        cv2.rectangle(frame, (x, y - th - 10), (x + tw + 18, y + 7), BLACK, -1)
+        cv2.rectangle(frame, (x, y - th - 10), (x + tw + 18, y + 7), color, 1, self.line_type)
+        cv2.putText(frame, text, (x + 9, y), FONT_MAIN, scale, color, thickness, self.line_type)
 
     def _mouse_cb(self, event, x, y, flags, param):
         return

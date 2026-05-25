@@ -402,6 +402,42 @@ def quantize_absolute_audio_angle(angle, sector_deg=None):
     return (round((float(angle) % 360.0) / sector) * sector) % 360.0
 
 
+AUDIO_SECTOR_NAMES = (
+    "FRONT",
+    "FRONT_LEFT",
+    "BACK_LEFT",
+    "BACK",
+    "BACK_RIGHT",
+    "FRONT_RIGHT",
+)
+
+
+def audio_sector_payload(angle_deg):
+    angle = _safe_float(angle_deg)
+    if angle is None:
+        return {}
+    sector_count = len(AUDIO_SECTOR_NAMES)
+    sector_deg = 360.0 / float(sector_count)
+    target_deg = quantize_absolute_audio_angle(angle, sector_deg)
+    sector_index = int(round(target_deg / sector_deg)) % sector_count
+    return {
+        "sector": AUDIO_SECTOR_NAMES[sector_index],
+        "sector_index": sector_index,
+        "sector_count": sector_count,
+        "target_motor_deg": float(target_deg),
+    }
+
+
+def _safe_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
 def audio_detection_to_motor_angle(audio_detection):
     mode = str(getattr(config, "TELLO_AUDIO_DIRECTION_MODE", "legacy")).lower()
     raw_abs = float(
@@ -500,7 +536,6 @@ class AudioDirectionStabilizer:
             stable_angle = (angles[mid - 1] + angles[mid]) / 2.0
         self.last_reason = f"stable:{best_bin}:{votes}"
         return stable_angle
-
 
 class AudioSearchLimiter:
     """Bound audio-only pan searches so they cannot loop forever."""
@@ -1530,6 +1565,7 @@ def main():
 
             fire_hit_detected = bool(now_fire < fire_hit_pulse_until)
             fire_fired_event = bool(now_fire < fire_fired_pulse_until)
+            fire_bbox = laser_spot.get("hit_bbox") if fire_assess_active else None
             laser_status.update({
                 "laser_dot": laser_spot,
                 "hit_detected": fire_hit_detected,
@@ -1544,6 +1580,7 @@ def main():
                 "fire_sample_frames": int(fire_sample_frames),
                 "fire_window_sec": float(fire_window_sec),
                 "fire_elapsed_sec": float(max(0.0, now_fire - fire_assess_start)) if fire_assess_start else 0.0,
+                "fire_bbox": fire_bbox,
             })
             last_telemetry.update({
                 "hit_detected": fire_hit_detected,
@@ -1555,6 +1592,7 @@ def main():
                 "fire_id": int(fire_assess_id),
                 "fire_hit_frames": int(fire_hit_frames),
                 "fire_sample_frames": int(fire_sample_frames),
+                "fire_bbox": fire_bbox,
             })
 
             decision.update_engagement_state(target_visible, threat_info)
@@ -1565,11 +1603,42 @@ def main():
             elapsed_for_fps = max(1e-6, time.perf_counter() - started)
             loop_fps = frame_idx / elapsed_for_fps
             with state.lock:
+                audio_fallback_active = event == "audio_fallback"
+                audio_sector_angle = None
+                if isinstance(audio_detection, dict):
+                    audio_sector_angle = audio_detection.get(
+                        "sector_doa_deg",
+                        audio_detection.get(
+                            "learned_direction_deg",
+                            audio_detection.get(
+                                "corrected_doa_deg",
+                                audio_detection.get("send_angle", state.audio_doa),
+                            ),
+                        ),
+                    )
+                elif state.audio_detected:
+                    audio_sector_angle = state.audio_doa
+                sector_info = audio_sector_payload(audio_sector_angle)
+                if not args.audio_fallback:
+                    audio_status = "OFF"
+                elif target:
+                    audio_status = "VISION_HOLD"
+                elif audio_fallback_active:
+                    audio_status = "AUDIO_SEARCH"
+                elif state.audio_detected:
+                    audio_status = "LISTENING"
+                else:
+                    audio_status = "IDLE"
                 audio_info = {
                     "enabled": bool(args.audio_fallback),
                     "direction_deg": state.audio_doa,
+                    "drone_detected": bool(args.audio_fallback and not target and (audio_detection or state.audio_detected)),
                     "confidence": state.audio_score,
+                    "detected": state.audio_detected,
+                    "fallback_active": audio_fallback_active,
+                    "status": audio_status,
                 }
+                audio_info.update(sector_info)
             jetson_sender.maybe_send(
                 frame_id=frame_idx,
                 frame_w=frame_w,

@@ -52,6 +52,10 @@ class UltraYubinMotorController:
         self.invert_y_to_pl = os.getenv("ULTRA_CHAN_INVERT_Y_TO_PL", os.getenv("ULTRA_YUBIN_INVERT_Y_TO_PL", "1")) == "1"
         self.center_on_start = os.getenv("ULTRA_CHAN_CENTER_ON_START", os.getenv("ULTRA_YUBIN_CENTER_ON_START", "1")) == "1"
         self.async_send = os.getenv("ULTRA_CHAN_ASYNC_SEND", os.getenv("ULTRA_YUBIN_ASYNC_SEND", "1" if _get_config_value("ULTRA_CHAN_ASYNC_SEND", True) else "0")) == "1"
+        self.readpos_hz = max(
+            0.0,
+            float(os.getenv("ULTRA_CHAN_READPOS_HZ", os.getenv("ULTRA_YUBIN_READPOS_HZ", "5.0"))),
+        )
         self.laser_id = int(os.getenv("ULTRA_CHAN_LASER_ID", os.getenv("ULTRA_YUBIN_LASER_ID", str(_get_config_value("ULTRA_CHAN_LASER_ID", 3)))))
         self.cur_pan = int(_get_config_value("PAN_CENTER", 2048))
         self.cur_tilt = int(os.getenv("ULTRA_CHAN_CENTER_TILT", os.getenv("ULTRA_YUBIN_CENTER_TILT", "2772")))
@@ -66,6 +70,8 @@ class UltraYubinMotorController:
         self._last_control_sent = 0.0
         self._smooth_cx = None
         self._smooth_cy = None
+        self._readpos_stop = threading.Event()
+        self._readpos_thread = None
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.settimeout(self.timeout)
         self._tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -94,6 +100,11 @@ class UltraYubinMotorController:
             "distance_mm": None,
             "laser": None,
             "laser_base_tick": None,
+            "present_pan": None,
+            "present_tilt": None,
+            "present_ms": 0.0,
+            "present_timestamp": 0.0,
+            "present_usb_ok": 0,
         }
 
     def _request(self, cmd):
@@ -103,6 +114,18 @@ class UltraYubinMotorController:
             data, _ = self._sock.recvfrom(512)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
         return data.decode("ascii", errors="replace").strip(), elapsed_ms
+
+    def _try_request(self, cmd):
+        if not self._command_lock.acquire(blocking=False):
+            return None, 0.0
+        try:
+            started = time.perf_counter()
+            self._sock.sendto((cmd.rstrip() + "\n").encode("ascii"), (self.host, self.port))
+            data, _ = self._sock.recvfrom(512)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            return data.decode("ascii", errors="replace").strip(), elapsed_ms
+        finally:
+            self._command_lock.release()
 
     def _send_async(self, cmd):
         with self._command_lock:
@@ -182,6 +205,54 @@ class UltraYubinMotorController:
         })
         return dict(self.last_telemetry)
 
+    def _update_present_position(self, reply, elapsed_ms):
+        parsed = self._parse_reply(reply)
+        try:
+            pan = int(parsed.get("pan", ""))
+            tilt = int(parsed.get("tilt", ""))
+        except ValueError:
+            return
+        self.cur_pan = pan
+        self.cur_tilt = tilt
+        self.last_telemetry.update({
+            "ready": True,
+            "present_pan": pan,
+            "present_tilt": tilt,
+            "present_ms": float(elapsed_ms),
+            "present_timestamp": time.time(),
+            "present_usb_ok": int(parsed.get("usb", "0")) if parsed.get("usb", "0").isdigit() else 0,
+            "present_reply": reply,
+            "present_source": "READPOS",
+        })
+
+    def _start_readpos_polling(self):
+        if self.readpos_hz <= 0.0:
+            return
+        if self._readpos_thread is not None and self._readpos_thread.is_alive():
+            return
+        self._readpos_stop.clear()
+        self._readpos_thread = threading.Thread(target=self._readpos_loop, daemon=True)
+        self._readpos_thread.start()
+        print(f"[ultra_yubin] READPOS polling {self.readpos_hz:.1f}Hz")
+
+    def _readpos_loop(self):
+        period = 1.0 / max(0.1, self.readpos_hz)
+        while not self._readpos_stop.wait(period):
+            if not self.ready:
+                continue
+            if time.perf_counter() - self._last_control_sent < self.control_period_sec:
+                continue
+            try:
+                reply, elapsed_ms = self._try_request("READPOS")
+                if reply:
+                    self._update_present_position(reply, elapsed_ms)
+            except Exception as exc:
+                self.last_telemetry.update({
+                    "present_usb_ok": 0,
+                    "present_error": str(exc),
+                    "present_timestamp": 0.0,
+                })
+
     def set_laser_tick(self, tick):
         tick = max(0, min(4095, int(tick)))
         try:
@@ -230,6 +301,7 @@ class UltraYubinMotorController:
                 center_reply, center_ms = self._request("CENTER")
                 self._update_from_reply(center_reply, center_ms, active=0, tx_cmd="CENTER")
                 print(f"[ultra_yubin] centered {center_reply}")
+            self._start_readpos_polling()
         except Exception as exc:
             print(f"[ultra_yubin] connection failed host={self.host} port={self.port}: {exc}")
         self.last_telemetry["ready"] = self.ready
@@ -455,6 +527,9 @@ class UltraYubinMotorController:
             return dict(self.last_telemetry)
 
     def stop(self):
+        self._readpos_stop.set()
+        if self._readpos_thread is not None and self._readpos_thread.is_alive():
+            self._readpos_thread.join(timeout=0.5)
         try:
             self._sock.close()
         except Exception:

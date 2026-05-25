@@ -1371,6 +1371,9 @@ int main(int argc, char **argv)
                 sw_pan = pan_now;
                 sw_tilt = tilt_now;
                 sw_count++;
+                if (!no_pl && open_pl_regs(base, &mem_fd, &map, &regs) == 0) {
+                    pl_cmd_set_goal(regs, pan_now, tilt_now);
+                }
             }
             count = sw_count;
             uint32_t laser_goal = laser_goal_from_tilt(tilt_now, front_tilt,
